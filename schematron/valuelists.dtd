@@ -1,0 +1,11 @@
+<!-- DTD fuer metadata/valuelists.xml (Modul E, dita_modularisierung v14 Abschnitt 6) -->
+<!-- Beschreibt nur die zulaessige Form (Elemente, Schachtelung), nicht die -->
+<!-- tatsaechlichen Werte. Aendert sich praktisch nie. -->
+
+<!ELEMENT valuelist-set (valuelist)*>
+
+<!ELEMENT valuelist (value)*>
+<!ATTLIST valuelist field CDATA #REQUIRED>
+
+<!ELEMENT value (value)*>
+<!ATTLIST value name CDATA #REQUIRED>
