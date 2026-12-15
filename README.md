@@ -1,133 +1,148 @@
 # metadata_validation
 
-Modul E aus dem modularisierten DITA-Dokumentenmanagement
-(Konfigurationsprotokoll v15, Abschnitt 7). Prüft Metadaten in
-DITA-Topics aus A(+B) bzw. aus B allein gegen `schematron/metadata_rules.sch`,
-das seine erlaubten Werte aus `metadata/valuelists.xml` (A und ggf. B)
-liest statt sie fest im Regelcode zu führen. Prüft dabei
-`metadata/valuelists.xml` selbst (Struktur und Inhalt) vollständig.
+Module E of the modular DITA document management (configuration protocol,
+section 7 E). Checks the metadata of DITA topics (`*.dita`) in A (with B)
+or in B alone against `schematron/metadata_rules.sch`. The allowed values
+come from `metadata/valuelists.xml` of A and B; this file is checked as
+well. Customer-neutral, exists once, optional per repository
+(`vars.USE_MODULE_E`).
 
-## Wofür dieses Repo zuständig ist – und wofür nicht
+## What this repository is responsible for - and what not
 
-- **Zuständig:** Pflichtfeld-Prüfung im Prolog (`audience`,
-  `lifecycle-stage`, `status`), Werteabgleich gegen `valuelists.xml`
-  (13 Schematron-Regeln), feldweiser Merge der Wertelisten aus A/B,
-  Struktur- und Inhaltsprüfung von `valuelists.xml` selbst (eigene DTD).
-- **Nicht zuständig:** DITA-Content-DTD-Validierung (Modul C),
-  Linkprüfung (Modul D), Terminologie (Modul F), Gestaltungswerte/PDF-
-  oder HTML-Publikation (Module G, H).
+- **Responsible:** mandatory metadata in the prolog and on the root
+  element, comparison with the value lists, merging the value lists of A
+  and B, structure and values of `metadata/valuelists.xml`.
+- **Not responsible:** validity of topics against the DITA DTD (module C),
+  links (module D), terminology (module F), naming (module Q), PDF/HTML
+  publication (modules G/H). Maps are not checked.
 
-## Struktur
+## Structure
 
 ```
 metadata_validation/
-├── README.md                            ← diese Datei
-├── OPEN_ISSUES.md                       ← echte offene Punkte, keine geloesten Design-Fragen
+├── README.md                            <- this file
 ├── .gitignore
 ├── .github/actions/validate/
-│   ├── action.yml                       ← Composite Action, von A/B aufgerufen
-│   ├── validate_metadata.py             ← Ablaufsteuerung: DTD-Pruefung, Merge A/B, Schematron-Kompilierung, Pruefung
-│   └── parse_svrl.py                    ← SVRL-Ergebnis (Saxon) zu Fehler-/Warnungstexten
+│   ├── action.yml                       <- composite action, called by A/B
+│   ├── validate_metadata.py             <- value lists, topic search, call of Saxon, output
+│   └── parse_svrl.py                    <- reads the Schematron result
 ├── schematron/
-│   ├── metadata_rules.sch               ← 13 Regeln (Pflichtfelder + Werteliste-Abgleich)
-│   ├── valuelists.dtd                   ← eigene DTD (Struktur von metadata/valuelists.xml)
-│   └── catalog.xml                      ← loest den blossen Namen "valuelists.dtd" lokal auf
-└── tests/                                ← angelegt, automatisierte Tests noch nicht geschrieben (siehe OPEN_ISSUES.md)
+│   ├── metadata_rules.sch               <- the rules
+│   ├── valuelists.dtd                   <- structure of metadata/valuelists.xml
+│   └── catalog.xml                      <- resolves the name "valuelists.dtd" to the file above
+└── tests/
+    └── test_validate_metadata.py        <- unit tests
 ```
 
-## Aufruf aus A oder B
+## Call from A or B
 
 ```yaml
-- uses: <org>/metadata_validation/.github/actions/validate@v1.0.0
+# A (shared-path and exclude only if B is included, otherwise empty)
+- uses: <org>/metadata_validation/.github/actions/validate@v2.0.0
   with:
-    pfad-a: .                              # Repo-Wurzel A (project_content), Default '.'
-    pfad-b: ''                              # Repo-Wurzel B (shared_content), optional, leer = nur A
+    project-path: .
+    shared-path: contents/shared
+    exclude: contents/shared/templates
+
+# B alone
+- uses: <org>/metadata_validation/.github/actions/validate@v2.0.0
+  with:
+    project-path: ''
+    shared-path: .
+    exclude: templates
 ```
 
-Die Versionsnummer (`@v1.0.0`) wird von der aufrufenden Pipeline (A
-**und** B) explizit eingetragen – nie automatisch auf den neuesten Stand
-aktualisiert (Konfigurationsprotokoll Abschnitt 6).
+| Input | Required | Meaning |
+|---|---|---|
+| `project-path` | no (default `.`) | Root folder of A. Empty in the pipeline of B. |
+| `shared-path` | no | Root folder of B. Every topic below this folder counts as a topic of B, whatever its file name. Empty = A alone. If both paths name the same folder, this counts as "B alone". |
+| `exclude` | no | Folders to skip, separated by spaces. The topic templates of B contain placeholders on purpose and must be excluded. A folder that does not exist is only a note. |
 
-## Wichtige praktische Hinweise
+The version (`@v2.0.0`) is entered explicitly by the calling pipeline (A
+**and** B) and never updated automatically (protocol section 6).
 
-**Override-Richtung ist "A gewinnt", nicht "B gewinnt".** Bei
-Feld-Überschneidung in `valuelists.xml` setzt sich der Wert aus A durch
-– verbindliches, feldweises Override-Muster für E, G und H
-(Konfigurationsprotokoll v15, Abschnitt 4/6; **korrigiert gegenüber
-v14**, dort galt noch "B gewinnt"). Praktisch: `merge_valuelists()`
-verarbeitet die Repo-Pfade weiterhin in der Reihenfolge A zuerst, B
-danach, übernimmt ein Feld aber nur beim *ersten* Vorkommen – also aus
-A. Kommt ein Feld nur in A oder nur in B vor, gilt dieser Wert
-unverändert; nur bei echter Überschneidung gewinnt A.
+## Rules
 
-**Ein DTD-Verstoß in `valuelists.xml` blockiert (Exit-Code 1), eine
-fehlende Datei nur eine Warnung.** Anders als bei den TBX-Dateien in F
-oder `design-values.xml` in G/H ist ein Struktur-Verstoß gegen
-`valuelists.dtd` bei E ein blockierender Fehler. Fehlt die Datei in A
-komplett, obwohl E eingebunden ist, gibt es dagegen nur eine Warnung,
-die Metadaten-Prüfung wird dann übersprungen (sonst würde `$vl` leer
-sein und jede Wert-Regel fälschlich als Verstoß melden).
+Every violation blocks (exit code 1).
 
-**Catalog-Auflösung zweistufig, nicht über `xmllint --valid --catalogs`**
-(Konfigurationsprotokoll v21, Abschnitt 6 – nachgezogen aus dem
-Prüf-Chat, zuvor direkt übergebener Pfad). Bekannte libxml2-Einschränkung
-bei relativen `SYSTEM`-IDs, analog zu F und G:
-`validate_metadata.py` löst den DTD-Namen zuerst per `xmlcatalog` gegen
-`schematron/catalog.xml` auf, validiert dann per `xmllint --dtdvalid` mit
-dem aufgelösten Pfad. `--valuelists-dtd` (Direktpfad) entfällt dadurch,
-die Composite Action übergibt stattdessen `--catalog`.
+| Rule | Checked |
+|---|---|
+| 1 | `<audience>` present in `prolog/metadata` (exceptions below) |
+| 2, 3 | each `<audience>`: `@type` from the list `audience-type`, `@job` from `audience-job`, one value each |
+| 4 | `<audience>`: `@experiencelevel`, only if set, from `audience-experiencelevel` |
+| 7, 8 | `<othermeta name="status">` present (not in `translations/`), value from `status` |
+| 9 - 11 | `<othermeta name="translation-status">` only in `translations/[lang]/`, source topic approved, value from `translation-status` (convention of the predecessor project until module L exists) |
+| 12 | `<prodinfo>` is forbidden |
+| 13 | every single value in `@product`, on any element, from the list `product`; not empty |
+| 14 | `<othermeta name="component">` empty or a value from `component` |
+| 15 | `@product` on the root element: mandatory in A, optional in B |
 
-**Stub-Erkennung:** Eine `valuelists.xml`, die nach dem Merge kein
-einziges `<valuelist>`-Element enthält (typisch: noch im
-Stub-Zustand mit nur `<valuelist-set><!-- TODO ... --></valuelist-set>`),
-wird wie "fehlt" behandelt – Warnung statt Abbruch, Prüfung wird
-übersprungen. DTD-gültig, aber inhaltlich leer ist von einer "echten"
-Datei sonst nicht unterscheidbar (Fund aus dem Prüf-Chat, empirisch
-bestätigt).
+Rules 5 and 6 (`lifecycle-stage`) no longer exist.
 
-**Alle 13 Regeln sind als `<assert>` formuliert**, lösen bei Verstoß
-also einen blockierenden Fehler aus. `parse_svrl.py` unterstützt auch
-`successful-report`-Warnungen technisch, aktuell ist aber keine Regel
-als `<report>` (Warnung) formuliert.
+- **No `<audience>` needed (rule 1):** topics with
+  `outputclass="titlepage"` or `outputclass="imprint"` on the root element
+  and topics in a folder `fr.*` (collections of reusable fragments). If
+  they contain `<audience>`, its values are checked.
+- **Empty values and placeholders** such as `[PRODUCT]` are reported like
+  wrong values. A topic created from a template is red until it is filled
+  in (intended).
 
-**Regel 10 (`translation-status`) ist an das noch fehlende Modul L
-gekoppelt.** Die Pfad-Ableitung des Ausgangsmoduls aus dem
-Übersetzungspfad basiert auf der v8-Vorgänger-Konvention und ist noch
-nicht gegen Modul L (`content_translation`) gegengeprüft. Details in
-`OPEN_ISSUES.md`.
+## Value lists
 
-**Saxon-HE 12.9 + xmlresolver 5.2.2 (nicht `saxonche`), Java 21.** Das
-ISO-Schematron-Skeleton wird bei jedem Lauf auf einen festen
-Commit-SHA (`77dcd36c`) heruntergeladen, nicht auf den beweglichen
-Branch `master` – Schematron/schematron bietet keine offiziellen
-Versions-Tags für diese vier Dateien.
+- **Structure** against `valuelists.dtd`. If it is wrong, the topics are
+  not checked.
+- **Values:** only lowercase letters (a-z), digits, `.`, `_` and `-`; no
+  spaces (a space separates several values in one attribute), not empty.
+  The message names file, field and value. Recommendation, not checked:
+  use `.` only between a parent and a more specific value (`x200.xl`).
+- **"A wins" field by field:** if A and B both define a field, the list of
+  A replaces the list of B completely (`[WARNING]` in the log). Maintain
+  customer-wide lists (`audience-type`, `audience-job`, `product`,
+  `status`) only in B; A defines them only without B.
+- **File missing** in A or B: warning, the lists of the other repository
+  apply. No list at all, or no `<valuelist>` in it: warning, topics are
+  not checked.
 
-**`xmllint`/`xmlcatalog` werden für die DTD-Prüfung von `valuelists.xml`
-benötigt** (Paket `libxml2-utils`). Die Composite Action installiert
-beide bei Bedarf automatisch; für lokale Testläufe außerhalb der
-Pipeline müssen sie manuell vorhanden sein.
+## Practical notes
 
-**Vor produktivem Einsatz noch zu erledigen** (Details in
-`OPEN_ISSUES.md`): automatisierte Unit-Tests für `validate_metadata.py`
-und `parse_svrl.py` (bisher nur manuell gegen 14 Testdateien
-verifiziert), Verifikation unter Python 3.14 (entwickelt/getestet mit
-3.12), sowie der komplette repo-übergreifende Aufruf aus einem echten
-A- oder B-Repo.
+- **The DITA DTD is not loaded.** A topic names its DTD in the DOCTYPE
+  line; this module tells the XML parser not to load it. The rules need
+  nothing from the DTD, and module C checks the validity.
+- **Tools:** Saxon-HE 12.9 and xmlresolver 5.2.2 (Maven Central), ISO
+  Schematron skeleton (pinned to commit `77dcd36c`, it has no release
+  tags), Java 21. They are cached directly after the download. `xmllint`
+  and `xmlcatalog` (package `libxml2-utils`) are installed if missing.
+- **Running time:** Saxon starts once per topic, several topics at the
+  same time (at most four). Measured with two processor cores: about 0.6
+  seconds per topic.
+- **Findings** are listed in the log and shown as annotations in the pull
+  request.
 
-## Manuelle Prüfung lokal ausführen
+## Exit codes
 
-Automatisierte Tests stehen noch aus (siehe `OPEN_ISSUES.md`). Bis
-dahin lässt sich `validate_metadata.py` direkt aufrufen:
+| Code | Meaning |
+|---|---|
+| 0 | no blocking finding (warnings possible) |
+| 1 | at least one blocking finding |
+| 2 | wrong call, missing tool or unexpected crash (`::error::` in the log) - an incomplete run never passes as "OK" |
+
+## Version history
+
+| Version | Changes |
+|---|---|
+| `v2.0.0` | Rules follow the metadata model: `lifecycle-stage` dropped, `prodinfo` forbidden, `@product` mandatory in A with every value checked, `component` checked, `@experiencelevel` optional. Topics with a DOCTYPE line can be read. Topics without `<prolog>` are reported. Topics of B are recognised by their folder and checked only once. Values in `valuelists.xml` checked. Lists of B apply if the file is missing in A. Input `exclude`; inputs `pfad-a`/`pfad-b` renamed to `project-path`/`shared-path`; all texts in English; unit tests; tools cached directly after the download; no `OPEN_ISSUES.md` (open points as tickets). |
+| `v1.0.0` | First version. Could not read topics with a DOCTYPE line. |
+
+## Running the checks locally
+
+Unit tests (from the folder `metadata_validation`):
 
 ```
-python .github/actions/validate/validate_metadata.py \
-  --input <pfad-zu-A> [<pfad-zu-B>] \
-  --schema schematron/metadata_rules.sch \
-  --catalog schematron/catalog.xml \
-  --saxon-classpath <Saxon-HE.jar>:<xmlresolver.jar>:<xmlresolver-data.jar> \
-  --skeleton-dir <ordner-mit-4-iso-schematron-xsl-dateien> \
-  --parse-svrl .github/actions/validate/parse_svrl.py
+python -m unittest discover -s tests -v
 ```
 
-Benötigt lokal installiert: Python 3.14, Java 21 (für Saxon), `xmllint`/
-`xmlcatalog` (`libxml2-utils`).
+Without further tools, the tests that need `xmllint` or Saxon are skipped
+(`OK (skipped=23)` of 43 tests). For the complete run, install Java 21 and
+`libxml2-utils`, put the three jar files and the four skeleton files (see
+the download step in `action.yml`) into a folder and set the environment
+variables `E_SAXON_CLASSPATH` and `E_SKELETON_DIR`.

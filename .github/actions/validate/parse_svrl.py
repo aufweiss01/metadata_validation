@@ -1,59 +1,50 @@
-# -*- coding: utf-8 -*-
 #!/usr/bin/env python3
 """
-SVRL-Parser: Extrahiert Fehler- und Warnmeldungen aus Saxon SVRL-Output.
+parse_svrl.py - reads the result of a Schematron run (SVRL file).
 
-Verwendung:
-    python3 parse_svrl.py <svrl_datei> <modus>
+Used by validate_metadata.py (function read_svrl). Can also be called
+directly, e.g. to look at a single result file:
 
-    modus: 'fehler'    -> failed-assert Texte ausgeben
-           'warnungen' -> successful-report Texte ausgeben
+    python parse_svrl.py <svrl file> <errors|warnings>
 
-Herkunft: Vorgaengerprojekt v8 (shared/scripts/parse_svrl.py), fuer
-Modul E (metadata_validation) uebernommen und an die neuen Modulgrenzen
-angepasst (Speicherort .github/actions/validate/parse_svrl.py statt
-shared/scripts/). Eine Escaping-Stelle im Original-.bat war fehlerhaft
-(''^^^) statt ''^)) und wurde beim Uebertrag korrigiert (siehe
-modul_e_struktur.md).
-
-Speicherort: .github/actions/validate/parse_svrl.py
+    errors    texts of failed-assert elements (blocking findings)
+    warnings  texts of successful-report elements (currently no rule)
 """
 
-import xml.etree.ElementTree as ET
 import sys
+import xml.etree.ElementTree as ET
 
-NS = {'svrl': 'http://purl.oclc.org/dsdl/svrl'}
+NS = {"svrl": "http://purl.oclc.org/dsdl/svrl"}
 
 
-def parse_svrl(svrl_datei, modus):
+def read_svrl(svrl_file):
+    """Returns (errors, warnings), two lists of texts.
+
+    Raises ET.ParseError or OSError if the file cannot be read - a missing
+    result must never look like "no findings".
+    """
+    root = ET.parse(svrl_file).getroot()
+
+    def texts(element):
+        found = root.findall(f".//svrl:{element}/svrl:text", NS)
+        return [t for t in (" ".join("".join(e.itertext()).split()) for e in found) if t]
+
+    return texts("failed-assert"), texts("successful-report")
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1] not in ("errors", "warnings"):
+        print("Usage: parse_svrl.py <svrl file> <errors|warnings>", file=sys.stderr)
+        return 2
     try:
-        tree = ET.parse(svrl_datei)
-        root = tree.getroot()
-
-        if modus == 'fehler':
-            elemente = root.findall('.//svrl:failed-assert/svrl:text', NS)
-        elif modus == 'warnungen':
-            elemente = root.findall('.//svrl:successful-report/svrl:text', NS)
-        else:
-            print('Unbekannter Modus: ' + modus, file=sys.stderr)
-            sys.exit(1)
-
-        for el in elemente:
-            text = ' '.join((el.text or '').split())
-            if text:
-                print(text)
-
-    except ET.ParseError as e:
-        print('XML-Parse-Fehler: ' + str(e), file=sys.stderr)
-        sys.exit(1)
-    except FileNotFoundError:
-        print('Datei nicht gefunden: ' + svrl_datei, file=sys.stderr)
-        sys.exit(1)
+        errors, warnings = read_svrl(argv[0])
+    except (ET.ParseError, OSError) as e:
+        print(f"ERROR: cannot read {argv[0]}: {e}", file=sys.stderr)
+        return 2
+    for text in errors if argv[1] == "errors" else warnings:
+        print(text)
+    return 0
 
 
-if __name__ == '__main__':
-    if len(sys.argv) != 3:
-        print('Verwendung: parse_svrl.py <svrl_datei> <fehler|warnungen>',
-              file=sys.stderr)
-        sys.exit(1)
-    parse_svrl(sys.argv[1], sys.argv[2])
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

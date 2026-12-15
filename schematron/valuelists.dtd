@@ -1,6 +1,6 @@
-<!-- DTD fuer metadata/valuelists.xml (Modul E, dita_modularisierung v14 Abschnitt 6) -->
-<!-- Beschreibt nur die zulaessige Form (Elemente, Schachtelung), nicht die -->
-<!-- tatsaechlichen Werte. Aendert sich praktisch nie. -->
+<!-- DTD for metadata/valuelists.xml (module E, configuration protocol -->
+<!-- section 6). Describes only the allowed form (elements, nesting),   -->
+<!-- not the actual values. Practically never changes.                  -->
 
 <!ELEMENT valuelist-set (valuelist)*>
 
