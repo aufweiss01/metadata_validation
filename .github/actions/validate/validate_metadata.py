@@ -1,346 +1,400 @@
 #!/usr/bin/env python3
 """
-validate_metadata.py - Modul E (metadata_validation)
+validate_metadata.py - module E (metadata_validation)
 
-DTD-Struktur-Pruefung von valuelists.xml, technischer Hintergrund:
-  xmllint validiert relative SYSTEM-IDs (wie sie valuelists.xml verwendet)
-  NICHT zuverlaessig ueber "xmllint --valid --catalogs" - libxml2 loest
-  die relative SYSTEM-ID vor dem Catalog-Lookup gegen den Pfad der
-  gepruefeten Datei auf, wodurch kein Catalog-Eintrag mehr trifft (real
-  bei F verifiziert, siehe modul_f_struktur.md; identisches Vorgehen jetzt
-  auch bei E - Protokoll v21 Abschnitt 6, Nachzieh-Auftrag aus dem
-  Pruefchat, siehe modul_e_struktur.md). Stattdessen zweistufig:
-    1. xmlcatalog <catalog.xml> "valuelists.dtd"
-       -> loest den blossen Namen ueber den Catalog auf E's echte lokale
-          DTD-Kopie auf (das ist der eigentliche Catalog-Einsatz,
-          Abschnitt 6)
-    2. xmllint --dtdvalid <aufgeloester Pfad> <valuelists.xml-Datei>
-       -> eigentliche DTD-Validierung mit explizitem Pfad
-  Anders als bei F (dort immer nur Warnung) blockiert ein DTD-Verstoss bei
-  E weiterhin (Exit-Code 1) - an diesem Verhalten aendert die Catalog-
-  Umstellung nichts, nur die Art, wie der DTD-Pfad ermittelt wird.
+Checks the metadata of DITA topics (*.dita) in A (project_content) and B
+(shared_content) against metadata_rules.sch. The allowed values come from
+metadata/valuelists.xml of A and B, which is checked as well.
 
-Prueft Metadaten (Struktur + Inhalt) in DITA-Topics aus A und ggf. B gegen
-metadata_rules.sch, das seine erlaubten Werte aus metadata/valuelists.xml
-liest statt sie fest im Regelcode zu fuehren (Protokoll v14 Abschnitt 7,
-Modul E). Wertet feldweise aus - A gewinnt bei Ueberschneidung (Protokoll
-v15 Abschnitt 4/6; korrigiert gegenueber v14, dort noch "B gewinnt").
+Three constellations:
+  A alone    --project-path .
+  A with B   --project-path . --shared-path contents/shared
+  B alone    --project-path "" --shared-path .
+  If both paths name the same folder, this counts as "B alone".
 
-Ablauf:
-  1. metadata/valuelists.xml je Repo (A, ggf. B) gegen valuelists.dtd
-     pruefen (Catalog-Aufloesung zweistufig, siehe oben, dann
-     xmllint --dtdvalid).
-  2. Feldweise mergen (A ueberschreibt B) -> merged/valuelists.xml,
-     abgelegt NEBEN der kompilierten validator.xsl (Design-Entscheidung,
-     siehe modul_e_struktur.md: document() in metadata_rules.sch loest
-     relativ zum Ort der validator.xsl auf, nicht zum Arbeitsverzeichnis
-     des Saxon-Aufrufs - xsl:param-Weitergabe funktioniert nicht mit dem
-     Standard-ISO-Schematron-Skeleton).
-  3. metadata_rules.sch dreistufig zu validator.xsl kompilieren
-     (iso_dsdl_include -> iso_abstract_expand -> iso_svrl_for_xslt2).
-  4. Jede .dita-Datei in den Input-Repos gegen validator.xsl pruefen,
-     SVRL-Ergebnis an parse_svrl.py (Subprozess, siehe dort) uebergeben.
+Which repository a topic belongs to is decided by its folder: everything
+below --shared-path is a topic of B. File names are never evaluated
+(protocol section 4).
 
-Fehlt metadata/valuelists.xml in A vollstaendig (nicht nur als Stub):
-Warnung statt Abbruch (Protokoll Abschnitt 7, Modul E) - die Schematron-
-Pruefung wird dann uebersprungen, da $vl sonst leer waere und JEDE
-Wert-Regel faelschlich als Verstoss melden wuerde (eigene Design-
-Entscheidung, siehe modul_e_struktur.md - im Protokoll nicht bis auf
-dieses Detail spezifiziert).
+Steps:
+  1. metadata/valuelists.xml of each repository: structure against
+     valuelists.dtd, then the form of every value (lowercase ASCII
+     letters, digits, ".", "_", "-"; not empty).
+     The DTD name is resolved with xmlcatalog and passed explicitly to
+     xmllint --dtdvalid: "xmllint --valid --catalogs" does not work with
+     a relative system ID.
+  2. Merge field by field, A wins -> merged/valuelists.xml next to the
+     compiled validator.xsl (document() in the rules is relative to it).
+  3. Compile metadata_rules.sch to validator.xsl with the ISO Schematron
+     skeleton (iso_dsdl_include, iso_abstract_expand, iso_svrl_for_xslt2).
+  4. Check every topic with Saxon.
+     The DTD named in the DOCTYPE line of a topic is not loaded: the rules
+     need nothing from it, and module C checks topics against the DTD.
 
-Aufruf:
-    python validate_metadata.py --input <repo-A> [<repo-B>] \\
-        --schema <pfad-zu-metadata_rules.sch> \\
-        --catalog <pfad-zu-catalog.xml> \\
-        --saxon-classpath <saxon.jar:xmlresolver.jar:xmlresolver-data.jar> \\
-        --skeleton-dir <ordner-mit-4-iso-schematron-xsl-dateien> \\
-        --parse-svrl <pfad-zu-parse_svrl.py>
+No value list at all (file missing or without <valuelist>): warning, the
+topics are not checked - otherwise every value would be reported.
 
-Exit-Code:
-    0 - keine Fehler (ggf. Warnungen moeglich, blockieren nicht)
-    1 - mindestens ein Fehler (failed-assert) gefunden
-    2 - Aufruffehler (Pfad fehlt, Kompilierung fehlgeschlagen, Catalog
-        kann valuelists.dtd nicht aufloesen, xmllint/xmlcatalog/java
-        nicht gefunden)
+Exit codes:
+  0  no blocking finding (warnings possible)
+  1  at least one blocking finding
+  2  call error, missing tool or unexpected crash - an incomplete run must
+     never pass as "all OK"
 """
 
 import argparse
+import concurrent.futures
+import os
+import re
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
 import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from parse_svrl import read_svrl
 
 VALUELISTS_DTD_SYSTEM_ID = "valuelists.dtd"
-ECHTE_FEHLER_MARKER = ("validity error", "does not validate against")
+VALUE_RE = re.compile(r"[a-z0-9._-]+")
+XMLLINT_ERROR_MARKERS = ("validity error", "parser error", "does not validate against")
+# Many short Java runs (one per topic): quick start instead of peak speed.
+JAVA_OPTIONS = ("-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC")
+# Saxon option: the XML parser does not load the external DTD of a topic.
+SAXON_NO_DTD = ("--parserFeature?uri=http%3A//apache.org/xml/features/"
+                "nonvalidating/load-external-dtd:false")
 
 
-def resolve_dtd_pfad(catalog_pfad):
+class SetupError(Exception):
+    """Wrong call or missing tool (exit code 2)."""
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+def clean(value):
+    """Replaces control characters (line breaks etc.) with '?'.
+
+    Values from files must never start a new log line: a line beginning
+    with '::' would be a GitHub workflow command.
     """
-    Loest VALUELISTS_DTD_SYSTEM_ID ueber den XML-Catalog auf den
-    tatsaechlichen lokalen Pfad von E's DTD-Kopie auf. Bricht mit einer
-    klaren Meldung ab, wenn der Catalog den Namen nicht kennt oder
-    xmlcatalog fehlt - das ist ein Konfigurationsfehler von E selbst,
-    keine valuelists.xml-Warnung. Identisches Muster wie F
-    (resolve_dtd_pfad) und G (resolve_dtd_path), siehe Docstring oben.
-    """
+    return "".join("?" if ord(c) < 32 or ord(c) == 127 else c for c in str(value))
+
+
+def _escape_data(value):
+    return str(value).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _escape_property(value):
+    return _escape_data(value).replace(":", "%3A").replace(",", "%2C")
+
+
+def display(path):
     try:
-        ergebnis = subprocess.run(
-            ["xmlcatalog", str(catalog_pfad), VALUELISTS_DTD_SYSTEM_ID],
-            capture_output=True, text=True
-        )
-    except FileNotFoundError:
-        raise RuntimeError(
-            "xmlcatalog nicht gefunden. libxml2-utils installieren "
-            "(apt-get install libxml2-utils)."
-        )
-    aufgeloest = ergebnis.stdout.strip()
-    if ergebnis.returncode != 0 or not aufgeloest:
-        raise RuntimeError(
-            f"Catalog '{catalog_pfad}' konnte '{VALUELISTS_DTD_SYSTEM_ID}' "
-            f"nicht aufloesen: {ergebnis.stderr.strip()}"
-        )
-    dtd_pfad = Path(aufgeloest)
-    if not dtd_pfad.is_file():
-        raise RuntimeError(
-            f"Catalog loest '{VALUELISTS_DTD_SYSTEM_ID}' auf '{dtd_pfad}' "
-            f"auf, aber diese Datei existiert nicht."
-        )
-    return dtd_pfad
+        return Path(path).resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        return Path(path).as_posix()
 
 
-def find_valuelists(repo_root: Path):
-    p = repo_root / "metadata" / "valuelists.xml"
-    return p if p.is_file() else None
+def report(level, path, message):
+    """Log line plus annotation in the pull request (only in GitHub Actions)."""
+    name = display(path)
+    print(f"[{level}] {clean(name)}: {clean(message)}")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::{level.lower()} file={_escape_property(name)}::{_escape_data(message)}")
 
 
-def validate_dtd(xml_path: Path, dtd_path: Path):
-    """xmllint --dtdvalid: prueft Struktur unabhaengig vom internen DOCTYPE.
-    Rueckgabe: (valide: bool, fehlermeldungen: list[str]). Filtert
-    xmllint's eigene, irrefuehrende Vorab-Warnung heraus (erscheint auch
-    bei Erfolg, siehe resolve_dtd_pfad()-Docstring oben) - analog F/G."""
+# ---------------------------------------------------------------------------
+# External tools
+# ---------------------------------------------------------------------------
+
+def run_tool(command, hint):
     try:
-        result = subprocess.run(
-            ["xmllint", "--noout", "--dtdvalid", str(dtd_path), str(xml_path)],
-            capture_output=True, text=True,
-        )
+        return subprocess.run(command, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
     except FileNotFoundError:
-        print("FEHLER: xmllint nicht gefunden (libxml2-utils installiert?)", file=sys.stderr)
-        sys.exit(2)
+        raise SetupError(f"{command[0]} not found ({hint}).") from None
+
+
+def resolve_dtd_path(catalog):
+    """Resolves valuelists.dtd with the catalog of this module."""
+    result = run_tool(["xmlcatalog", str(catalog), VALUELISTS_DTD_SYSTEM_ID],
+                      "install libxml2-utils")
+    resolved = result.stdout.strip()
+    if result.returncode != 0 or not resolved:
+        raise SetupError(f"Catalog {catalog} does not resolve "
+                         f"'{VALUELISTS_DTD_SYSTEM_ID}': {result.stderr.strip()}")
+    if not Path(resolved).is_file():
+        raise SetupError(f"Catalog {catalog} resolves '{VALUELISTS_DTD_SYSTEM_ID}' "
+                         f"to '{resolved}', but this file does not exist.")
+    return Path(resolved)
+
+
+def check_structure(valuelists, dtd):
+    """Returns the structure errors of a valuelists.xml (empty = valid)."""
+    result = run_tool(["xmllint", "--noout", "--nonet", "--dtdvalid", str(dtd),
+                       str(valuelists)], "install libxml2-utils")
     if result.returncode == 0:
-        return True, []
-    fehlerzeilen = [
-        zeile for zeile in result.stderr.splitlines()
-        if any(marker in zeile for marker in ECHTE_FEHLER_MARKER)
-    ]
-    if not fehlerzeilen:
-        fehlerzeilen = [
-            f"xmllint meldet Exitcode {result.returncode} ohne auswertbare "
-            f"Fehlermeldung."
-        ]
-    return False, fehlerzeilen
-
-
-def merge_valuelists(paths):
-    """Merged mehrere valuelist-set-Dateien feldweise. ERSTE Datei in der
-    Liste gewinnt bei Ueberschneidung (Aufrufer uebergibt weiterhin [A, B]
-    in dieser Reihenfolge - A zuerst, damit A gewinnt; Protokoll v15
-    Abschnitt 4/6, korrigiert gegenueber v14, dort noch "B gewinnt"/letzte
-    Datei gewinnt).
-
-    Gibt zusaetzlich die Liste der Felder zurueck, die in mehr als einer
-    Datei vorkommen (also tatsaechlich ueberschrieben wurden) - Protokoll
-    v14 Abschnitt 3 (MUSS: Pruefung auf Abweichung bei Override) und
-    Abschnitt 5 ("Warnung bei Abweichung A/B")."""
-    fields = {}
-    order = []
-    feld_herkunft = {}  # field -> Anzahl Dateien, die dieses Feld definieren
-    for p in paths:
-        if p is None:
-            continue
-        tree = ET.parse(p)
-        root = tree.getroot()
-        for vl in root.findall("valuelist"):
-            field = vl.get("field")
-            if field is None:
-                continue
-            if field not in fields:
-                order.append(field)
-                fields[field] = vl  # nur beim ERSTEN Vorkommen setzen -> A gewinnt
-            feld_herkunft[field] = feld_herkunft.get(field, 0) + 1
-    ueberschriebene_felder = sorted(f for f, n in feld_herkunft.items() if n > 1)
-    merged = ET.Element("valuelist-set")
-    for field in order:
-        merged.append(fields[field])
-    return ET.ElementTree(merged), ueberschriebene_felder
-
-
-def run_saxon(saxon_classpath, source, xsl, out):
-    r = subprocess.run(
-        ["java", "-cp", saxon_classpath, "net.sf.saxon.Transform",
-         f"-s:{source}", f"-xsl:{xsl}", f"-o:{out}"],
-        capture_output=True, text=True,
-    )
-    return r.returncode == 0, r.stderr.strip()
-
-
-def compile_schematron(sch_path, skeleton_dir, saxon_classpath, work_dir):
-    s1, s2, validator = work_dir / "s1.xsl", work_dir / "s2.xsl", work_dir / "validator.xsl"
-    steps = [
-        (sch_path, skeleton_dir / "iso_dsdl_include.xsl", s1),
-        (s1, skeleton_dir / "iso_abstract_expand.xsl", s2),
-        (s2, skeleton_dir / "iso_svrl_for_xslt2.xsl", validator),
-    ]
-    for src, xsl, out in steps:
-        ok, err = run_saxon(saxon_classpath, src, xsl, out)
-        if not ok:
-            print(f"FEHLER: Schematron-Kompilierung fehlgeschlagen ({xsl.name}):\n{err}",
-                  file=sys.stderr)
-            sys.exit(2)
-    return validator
-
-
-def parse_svrl_via_subprocess(parse_svrl_py, svrl_datei, modus):
-    r = subprocess.run(
-        [sys.executable, str(parse_svrl_py), str(svrl_datei), modus],
-        capture_output=True, text=True,
-    )
-    if r.returncode != 0:
-        print(f"FEHLER: parse_svrl.py ({modus}) fehlgeschlagen: {r.stderr.strip()}", file=sys.stderr)
         return []
-    return [line for line in r.stdout.splitlines() if line.strip()]
+    # xmllint also prints a misleading warning about the relative DTD name.
+    errors = [line.strip() for line in result.stderr.splitlines()
+              if any(marker in line for marker in XMLLINT_ERROR_MARKERS)]
+    return errors or [f"xmllint returned exit code {result.returncode} without a message"]
 
 
-def find_dita_files(repo_root: Path):
-    return sorted(d for d in repo_root.rglob("*.dita") if ".git" not in d.parts)
+def run_saxon(classpath, source, stylesheet, output, options=(), parameters=()):
+    """Returns None if Saxon succeeded, otherwise its message."""
+    result = run_tool(["java", *JAVA_OPTIONS, "-cp", classpath,
+                       "net.sf.saxon.Transform", *options,
+                       f"-s:{source}", f"-xsl:{stylesheet}", f"-o:{output}", *parameters],
+                      "Java 21 is needed for Saxon")
+    if result.returncode == 0:
+        return None
+    lines = [line.strip() for line in result.stderr.splitlines()
+             if line.strip() and not line.startswith("Picked up ")]
+    return " ".join(lines) or f"exit code {result.returncode} without a message"
 
 
-def main():
+def compile_rules(schema, skeleton_dir, classpath, work_dir):
+    source = schema
+    for step, target in (("iso_dsdl_include.xsl", "step1.xsl"),
+                         ("iso_abstract_expand.xsl", "step2.xsl"),
+                         ("iso_svrl_for_xslt2.xsl", "validator.xsl")):
+        stylesheet = Path(skeleton_dir) / step
+        if not stylesheet.is_file():
+            raise SetupError(f"Schematron skeleton file not found: {stylesheet}")
+        error = run_saxon(classpath, source, stylesheet, work_dir / target)
+        if error:
+            raise SetupError(f"Compiling the rules failed ({step}): {error}")
+        source = work_dir / target
+    return source
+
+
+# ---------------------------------------------------------------------------
+# Value lists
+# ---------------------------------------------------------------------------
+
+def check_values(valuelists):
+    """Checks the form of every value. Returns (errors, warnings)."""
+    errors, warnings, fields = [], [], set()
+    for valuelist in ET.parse(valuelists).getroot().findall("valuelist"):
+        field = valuelist.get("field", "")
+        if field in fields:
+            warnings.append(f"field '{field}' is listed more than once, only the first "
+                            f"list is used.")
+        fields.add(field)
+        for value in valuelist.iter("value"):
+            name = value.get("name", "")
+            if name == "":
+                errors.append(f"field '{field}': empty value.")
+            elif not VALUE_RE.fullmatch(name):
+                errors.append(f"field '{field}', value '{name}': only lowercase letters "
+                              f"(a-z), digits, '.', '_' and '-' are allowed, no spaces.")
+    return errors, warnings
+
+
+def merge_valuelists(files):
+    """Merges field by field; the first file that contains a field wins.
+
+    The caller passes A before B, so A wins. Returns (root element,
+    fields that occur in more than one file).
+    """
+    merged, overridden = {}, set()
+    for file in files:
+        fields = {}
+        for valuelist in ET.parse(file).getroot().findall("valuelist"):
+            fields.setdefault(valuelist.get("field"), valuelist)
+        for field, valuelist in fields.items():
+            if field in merged:
+                overridden.add(field)
+            else:
+                merged[field] = valuelist
+    root = ET.Element("valuelist-set")
+    root.extend(merged.values())
+    return root, sorted(overridden)
+
+
+# ---------------------------------------------------------------------------
+# Topics
+# ---------------------------------------------------------------------------
+
+def is_below(path, folder):
+    return folder == path or folder in path.parents
+
+
+def find_topics(project, shared, excludes):
+    """Returns [(file, shared_topic, fragment_topic)], each file once.
+
+    B usually lies inside A (contents/shared); its files are found with B
+    and left out when A is searched.
+    """
+    topics = []
+    for root, is_shared in ((project, False), (shared, True)):
+        if root is None:
+            continue
+        for file in sorted(root.rglob("*.dita")):
+            folders = file.relative_to(root).parts[:-1]
+            if not file.is_file() or ".git" in folders:
+                continue
+            if not is_shared and shared is not None and is_below(file, shared):
+                continue
+            if any(is_below(file, e) for e in excludes):
+                continue
+            topics.append((file, is_shared, any(f.startswith("fr.") for f in folders)))
+    return topics
+
+
+def check_topic(topic, number, validator, classpath, work_dir):
+    """Returns (errors, warnings) for one topic."""
+    file, shared_topic, fragment_topic = topic
+    output = work_dir / f"result_{number}.svrl"
+    error = run_saxon(
+        classpath, file, validator, output, options=(SAXON_NO_DTD,),
+        parameters=(f"?shared-topic={'true' if shared_topic else 'false'}()",
+                    f"?fragment-topic={'true' if fragment_topic else 'false'}()"))
+    if error:
+        return [f"topic could not be checked: {error}"], []
+    return read_svrl(output)
+
+
+# ---------------------------------------------------------------------------
+# Main program
+# ---------------------------------------------------------------------------
+
+def resolve_folder(value, option):
+    if not value:
+        return None
+    folder = Path(value).resolve()
+    if not folder.is_dir():
+        raise SetupError(f"{option}: folder not found: {value}")
+    return folder
+
+
+def resolve_repositories(project_path, shared_path):
+    project = resolve_folder(project_path, "--project-path")
+    shared = resolve_folder(shared_path, "--shared-path")
+    if project is None and shared is None:
+        raise SetupError("--project-path and --shared-path are both empty.")
+    if project == shared:
+        project = None  # B alone
+    return project, shared
+
+
+def collect_valuelists(repositories, dtd):
+    """Checks the value lists. Returns (usable files, number of errors)."""
+    files, errors = [], 0
+    for label, root in repositories:
+        file = root / "metadata" / "valuelists.xml"
+        if not file.is_file():
+            report("WARNING", file, f"value lists of {label} not found.")
+            continue
+        problems = check_structure(file, dtd)
+        warnings = []
+        if problems:
+            problems = [f"structure: {p}" for p in problems]
+        else:
+            problems, warnings = check_values(file)
+            files.append(file)
+        for message in warnings:
+            report("WARNING", file, message)
+        for message in problems:
+            report("ERROR", file, message)
+        errors += len(problems)
+        if problems and file not in files:
+            # Without a readable structure the merged lists would be wrong.
+            return None, errors
+    return files, errors
+
+
+def run(args):
+    project, shared = resolve_repositories(args.project_path, args.shared_path)
+    excludes = []
+    for folder in args.exclude:
+        if Path(folder).is_dir():
+            excludes.append(Path(folder).resolve())
+            print(f"[NOTE] Folder skipped (exclude): {clean(folder)}")
+        else:
+            print(f"[NOTE] Folder to exclude not present: {clean(folder)}")
+
+    repositories = [(label, root) for label, root in (("A", project), ("B", shared)) if root]
+    files, errors = collect_valuelists(repositories, resolve_dtd_path(args.catalog))
+    if files is None:
+        print("[ERROR] Metadata check stopped: correct the structure of valuelists.xml "
+              "first. Topics were not checked.")
+        return 1
+
+    merged, overridden = merge_valuelists(files)
+    if overridden:
+        print(f"[WARNING] Value lists defined in A and B, the list of A replaces the list "
+              f"of B completely: {clean(', '.join(overridden))}")
+    if len(merged) == 0:
+        print("[WARNING] No value lists found (metadata/valuelists.xml missing or without "
+              "<valuelist>). Topics were not checked.")
+        return 1 if errors else 0
+
+    topics = find_topics(project, shared, excludes)
+    warnings = with_findings = 0
+    if topics:
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp)
+            (work_dir / "merged").mkdir()
+            ET.ElementTree(merged).write(work_dir / "merged" / "valuelists.xml",
+                                         encoding="UTF-8", xml_declaration=True)
+            validator = compile_rules(args.schema, args.skeleton_dir,
+                                      args.saxon_classpath, work_dir)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+                results = pool.map(
+                    lambda item: check_topic(item[1], item[0], validator,
+                                             args.saxon_classpath, work_dir),
+                    enumerate(topics))
+                for (file, _, _), (topic_errors, topic_warnings) in zip(topics, results):
+                    for message in topic_warnings:
+                        report("WARNING", file, message)
+                    for message in topic_errors:
+                        report("ERROR", file, message)
+                    warnings += len(topic_warnings)
+                    errors += len(topic_errors)
+                    with_findings += bool(topic_errors)
+
+    in_b = sum(1 for _, is_shared, _ in topics if is_shared)
+    print(f"Topics checked: {len(topics)} (A: {len(topics) - in_b}, B: {in_b}), "
+          f"topics with errors: {with_findings}")
+    if errors:
+        print(f"[ERROR] Metadata check: {errors} blocking finding(s).")
+        return 1
+    print("Metadata check: OK.")
+    return 0
+
+
+def parse_args(argv):
     parser = argparse.ArgumentParser(
-        description="Modul E - Metadaten-Validierung gegen metadata_rules.sch")
-    parser.add_argument("--input", nargs="+", required=True,
-                         help="Repo-Wurzel(n): A zuerst, optional B danach (A ueberschreibt B feldweise)")
+        description="Checks the metadata of DITA topics against metadata_rules.sch.")
+    parser.add_argument("--project-path", default="",
+                        help="Root folder of A (project_content). Empty = B alone.")
+    parser.add_argument("--shared-path", default="",
+                        help="Root folder of B (shared_content). Empty = A alone.")
+    parser.add_argument("--exclude", nargs="*", default=[],
+                        help="Folders to skip, e.g. the topic templates of B.")
     parser.add_argument("--schema", required=True, type=Path)
     parser.add_argument("--catalog", required=True, type=Path,
-                         help="Pfad zu E's catalog.xml (loest valuelists.dtd "
-                              "auf, analog F/G - Protokoll v21 Abschnitt 6).")
+                        help="catalog.xml of this module (resolves valuelists.dtd).")
     parser.add_argument("--saxon-classpath", required=True)
     parser.add_argument("--skeleton-dir", required=True, type=Path)
-    parser.add_argument("--parse-svrl", required=True, type=Path)
-    args = parser.parse_args()
+    parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1),
+                        help="Topics checked at the same time.")
+    return parser.parse_args(argv)
 
-    repos = [Path(p).resolve() for p in args.input]
-    for r in repos:
-        if not r.is_dir():
-            print(f"FEHLER: Repo-Pfad nicht gefunden: {r}", file=sys.stderr)
-            sys.exit(2)
 
+def main(argv=None):
+    args = parse_args(argv)
     try:
-        dtd_pfad = resolve_dtd_pfad(args.catalog)
-    except RuntimeError as e:
-        print(f"FEHLER: {e}", file=sys.stderr)
-        sys.exit(2)
-
-    # --- Schritt 1: valuelists.xml je Repo finden + DTD-pruefen ---
-    valuelists_paths = []
-    fehler = 0
-    for i, repo in enumerate(repos):
-        vl = find_valuelists(repo)
-        if vl is None:
-            if i == 0:
-                print(f"WARNUNG: metadata/valuelists.xml fehlt in {repo} (Modul E ist "
-                      f"eingebunden, aber die Datei ist nicht vorhanden). "
-                      f"Metadaten-Pruefung wird uebersprungen.")
-                print("Hinweis: Ohne Werteliste wuerde jede Wert-Regel faelschlich "
-                      "als Verstoss gemeldet - siehe modul_e_struktur.md.")
-                sys.exit(0)
-            else:
-                print(f"WARNUNG: metadata/valuelists.xml fehlt in {repo} (optionaler "
-                      f"Override durch B) - wird uebersprungen.")
-            continue
-        ok, fehlerzeilen = validate_dtd(vl, dtd_pfad)
-        if not ok:
-            print(f"FEHLER: {vl} verletzt valuelists.dtd:", file=sys.stderr)
-            for zeile in fehlerzeilen:
-                print(f"  -> {zeile}", file=sys.stderr)
-            fehler += 1
-        valuelists_paths.append(vl)
-
-    if fehler:
-        sys.exit(1)
-
-    with tempfile.TemporaryDirectory() as tmp:
-        work_dir = Path(tmp)
-
-        # --- Schritt 2: feldweise mergen -> merged/valuelists.xml ---
-        merged_dir = work_dir / "merged"
-        merged_dir.mkdir()
-        merged_tree, ueberschriebene_felder = merge_valuelists(valuelists_paths)
-        merged_root = merged_tree.getroot()
-
-        # Abweichungspruefung bei Override (Protokoll v14 Abschnitt 3, MUSS
-        # + Abschnitt 5: "Warnung bei Abweichung A/B"). Nur relevant, wenn
-        # tatsaechlich mehr als ein Repo angegeben wurde.
-        if len(valuelists_paths) > 1 and ueberschriebene_felder:
-            print("WARNUNG: folgende Felder sind in mehr als einer "
-                  "valuelists.xml definiert - A gewinnt, B's Wert wird fuer "
-                  f"diese Felder verworfen (Abschnitt 6): {', '.join(ueberschriebene_felder)}")
-
-        # Stub-Konvention (Protokoll Abschnitt 6): <valuelist-set> mit TODO-
-        # Kommentar, aber ohne <valuelist>-Kinder ist DTD-gueltig und daher
-        # von find_valuelists() ununterscheidbar von einer "echten" Datei.
-        # Ohne diese Pruefung wuerde jede Wert-Regel gegen eine leere Liste
-        # laufen und faelschlich fuer JEDE Topic-Datei fehlschlagen (Fund
-        # aus dem Pruefchat, empirisch bestaetigt). Wie "fehlt" behandeln:
-        # Warnung statt Abbruch, Schematron-Lauf ueberspringen.
-        if len(merged_root.findall("valuelist")) == 0:
-            print("WARNUNG: metadata/valuelists.xml enthaelt (nach Merge) "
-                  "keine <valuelist>-Elemente - vermutlich noch im Stub-Zustand "
-                  "(Protokoll Abschnitt 6). Metadaten-Pruefung wird uebersprungen.")
-            print("Hinweis: Ohne Werteliste wuerde jede Wert-Regel faelschlich "
-                  "als Verstoss gemeldet - siehe modul_e_struktur.md.")
-            sys.exit(0)
-
-        merged_path = merged_dir / "valuelists.xml"
-        merged_tree.write(merged_path, encoding="UTF-8", xml_declaration=True)
-
-        # --- Schritt 3: Schematron kompilieren ---
-        validator = compile_schematron(args.schema, args.skeleton_dir,
-                                        args.saxon_classpath, work_dir)
-
-        # --- Schritt 4: jede .dita-Datei pruefen ---
-        gesamt_fehler = []
-        gesamt_warnungen = []
-        geprueft = 0
-        for repo in repos:
-            for dita_datei in find_dita_files(repo):
-                geprueft += 1
-                svrl_out = work_dir / "result.svrl"
-                ok, err = run_saxon(args.saxon_classpath, dita_datei, validator, svrl_out)
-                if not ok:
-                    print(f"FEHLER: Saxon-Aufruf fuer {dita_datei} fehlgeschlagen:\n{err}",
-                          file=sys.stderr)
-                    gesamt_fehler.append(f"{dita_datei}: Saxon-Aufruf fehlgeschlagen")
-                    continue
-                for text in parse_svrl_via_subprocess(args.parse_svrl, svrl_out, "fehler"):
-                    gesamt_fehler.append(f"{dita_datei}: {text}")
-                for text in parse_svrl_via_subprocess(args.parse_svrl, svrl_out, "warnungen"):
-                    gesamt_warnungen.append(f"{dita_datei}: {text}")
-
-    print(f"{geprueft} .dita-Datei(en) geprueft.")
-    if gesamt_warnungen:
-        print(f"\n{len(gesamt_warnungen)} Warnung(en):")
-        for w in gesamt_warnungen:
-            print(f"  - {w}")
-    if gesamt_fehler:
-        print(f"\n{len(gesamt_fehler)} Fehler:")
-        for f in gesamt_fehler:
-            print(f"  - {f}")
-        sys.exit(1)
-
-    print("Keine Fehler gefunden.")
-    sys.exit(0)
+        return run(args)
+    except SetupError as e:
+        message = clean(e)
+    except Exception as e:  # incomplete run must never look like "OK"
+        message = f"unexpected error: {clean(type(e).__name__)}: {clean(e)}"
+    print(f"::error::validate_metadata.py aborted - {message}")
+    return 2
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

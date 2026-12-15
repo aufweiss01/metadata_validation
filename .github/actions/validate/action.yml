@@ -1,13 +1,17 @@
-name: 'DITA-Metadaten-Validierung'
-description: 'Prueft Metadaten (Struktur + Inhalt) in DITA-Topics gegen metadata_rules.sch und metadata/valuelists.xml aus A und ggf. B. Wertet feldweise aus - A ueberschreibt B bei Ueberschneidung.'
+name: 'DITA metadata validation'
+description: 'Checks the metadata of DITA topics (structure and values) in A (project_content) and B (shared_content) against metadata_rules.sch and metadata/valuelists.xml - module E. Value lists are merged field by field, A wins.'
 
 inputs:
-  pfad-a:
-    description: 'Repo-Wurzel A (project_content) im aufrufenden Workspace.'
+  project-path:
+    description: 'Root folder of A (project_content). Empty in the pipeline of B (B alone).'
     required: false
     default: '.'
-  pfad-b:
-    description: 'Optional: Repo-Wurzel B (shared_content), falls als Submodul vorhanden. Leer = nur A.'
+  shared-path:
+    description: 'Root folder of B (shared_content): contents/shared in A with B included, . in the pipeline of B. Empty = A alone.'
+    required: false
+    default: ''
+  exclude:
+    description: 'Optional: folders to skip, separated by spaces, e.g. the topic templates of B. A folder that does not exist is only a note.'
     required: false
     default: ''
 
@@ -18,66 +22,69 @@ runs:
       with:
         python-version: '3.14'
 
-    - uses: actions/setup-java@v4
+    - uses: actions/setup-java@v5
       with:
         distribution: 'temurin'
         java-version: '21'
 
-    - name: xmllint/xmlcatalog-Verfuegbarkeit pruefen
+    - name: Check xmllint and xmlcatalog
       shell: bash
       run: |
-        if ! command -v xmllint >/dev/null 2>&1 || ! command -v xmlcatalog >/dev/null 2>&1; then
+        if ! command -v xmllint >/dev/null || ! command -v xmlcatalog >/dev/null; then
           sudo apt-get update && sudo apt-get install -y libxml2-utils
         fi
 
-    - name: Saxon-Cache
-      id: saxon-cache
-      uses: actions/cache@v4
+    # Saxon and the Schematron skeleton are saved directly after the
+    # download, so that a run with findings fills the cache as well.
+    - name: Restore tools from cache
+      id: tools-cache
+      uses: actions/cache/restore@v5
       with:
-        path: ${{ runner.temp }}/saxon
-        key: saxon-he-12.9-xmlresolver-5.2.2
+        path: ${{ runner.temp }}/metadata-tools
+        key: metadata-tools-saxon-he-12.9-xmlresolver-5.2.2-skeleton-77dcd36c
 
-    - name: Saxon-HE + xmlresolver herunterladen (nur bei Cache-Fehltreffer)
-      if: steps.saxon-cache.outputs.cache-hit != 'true'
+    # The skeleton has no release tags and is pinned to a commit.
+    - name: Download Saxon-HE, xmlresolver and ISO Schematron skeleton
+      if: steps.tools-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
-        mkdir -p "${{ runner.temp }}/saxon"
-        curl -sSL -o "${{ runner.temp }}/saxon/Saxon-HE-12.9.jar" https://repo1.maven.org/maven2/net/sf/saxon/Saxon-HE/12.9/Saxon-HE-12.9.jar
-        curl -sSL -o "${{ runner.temp }}/saxon/xmlresolver-5.2.2.jar" https://repo1.maven.org/maven2/org/xmlresolver/xmlresolver/5.2.2/xmlresolver-5.2.2.jar
-        curl -sSL -o "${{ runner.temp }}/saxon/xmlresolver-5.2.2-data.jar" https://repo1.maven.org/maven2/org/xmlresolver/xmlresolver/5.2.2/xmlresolver-5.2.2-data.jar
+        TOOLS="$RUNNER_TEMP/metadata-tools"
+        MAVEN="https://repo1.maven.org/maven2"
+        SKELETON="https://raw.githubusercontent.com/Schematron/schematron/77dcd36c53d12ed786c144ece3b2af7694abdc56/trunk/schematron/code"
+        mkdir -p "$TOOLS"
+        download() { curl -fsSL --retry 3 -o "$TOOLS/${1##*/}" "$1"; }
+        download "$MAVEN/net/sf/saxon/Saxon-HE/12.9/Saxon-HE-12.9.jar"
+        download "$MAVEN/org/xmlresolver/xmlresolver/5.2.2/xmlresolver-5.2.2.jar"
+        download "$MAVEN/org/xmlresolver/xmlresolver/5.2.2/xmlresolver-5.2.2-data.jar"
+        download "$SKELETON/iso_dsdl_include.xsl"
+        download "$SKELETON/iso_abstract_expand.xsl"
+        download "$SKELETON/iso_svrl_for_xslt2.xsl"
+        download "$SKELETON/iso_schematron_skeleton_for_saxon.xsl"
 
-    - name: Schematron-Skeleton-Cache
-      id: skeleton-cache
-      uses: actions/cache@v4
+    - name: Save tools in cache
+      if: steps.tools-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
       with:
-        path: ${{ runner.temp }}/schematron-skeleton
-        key: iso-schematron-skeleton-77dcd36c
+        path: ${{ runner.temp }}/metadata-tools
+        key: metadata-tools-saxon-he-12.9-xmlresolver-5.2.2-skeleton-77dcd36c
 
-    - name: ISO-Schematron-Skeleton herunterladen (nur bei Cache-Fehltreffer, gepinnt auf Commit)
-      if: steps.skeleton-cache.outputs.cache-hit != 'true'
+    # Inputs only via env, never as expressions in the script text.
+    # exclude is split at spaces.
+    - name: Check metadata
       shell: bash
+      env:
+        CHECK_PROJECT_PATH: ${{ inputs.project-path }}
+        CHECK_SHARED_PATH: ${{ inputs.shared-path }}
+        CHECK_EXCLUDE: ${{ inputs.exclude }}
       run: |
-        mkdir -p "${{ runner.temp }}/schematron-skeleton"
-        SHA=77dcd36c53d12ed786c144ece3b2af7694abdc56
-        BASE_URL="https://raw.githubusercontent.com/Schematron/schematron/$SHA/trunk/schematron/code"
-        curl -sSL -o "${{ runner.temp }}/schematron-skeleton/iso_dsdl_include.xsl" "$BASE_URL/iso_dsdl_include.xsl"
-        curl -sSL -o "${{ runner.temp }}/schematron-skeleton/iso_abstract_expand.xsl" "$BASE_URL/iso_abstract_expand.xsl"
-        curl -sSL -o "${{ runner.temp }}/schematron-skeleton/iso_svrl_for_xslt2.xsl" "$BASE_URL/iso_svrl_for_xslt2.xsl"
-        curl -sSL -o "${{ runner.temp }}/schematron-skeleton/iso_schematron_skeleton_for_saxon.xsl" "$BASE_URL/iso_schematron_skeleton_for_saxon.xsl"
-
-    - name: Pruefung ausfuehren
-      shell: bash
-      run: |
-        SAXON_CP="${{ runner.temp }}/saxon/Saxon-HE-12.9.jar:${{ runner.temp }}/saxon/xmlresolver-5.2.2.jar:${{ runner.temp }}/saxon/xmlresolver-5.2.2-data.jar"
-        if [ -n "${{ inputs.pfad-b }}" ]; then
-          INPUTS="${{ inputs.pfad-a }} ${{ inputs.pfad-b }}"
-        else
-          INPUTS="${{ inputs.pfad-a }}"
-        fi
-        python ${{ github.action_path }}/validate_metadata.py \
-          --input $INPUTS \
-          --schema ${{ github.action_path }}/../../../schematron/metadata_rules.sch \
-          --catalog ${{ github.action_path }}/../../../schematron/catalog.xml \
-          --saxon-classpath "$SAXON_CP" \
-          --skeleton-dir "${{ runner.temp }}/schematron-skeleton" \
-          --parse-svrl ${{ github.action_path }}/parse_svrl.py
+        TOOLS="$RUNNER_TEMP/metadata-tools"
+        SCHEMATRON="$GITHUB_ACTION_PATH/../../../schematron"
+        read -r -a EXCLUDE <<< "$CHECK_EXCLUDE"
+        python "$GITHUB_ACTION_PATH/validate_metadata.py" \
+          --project-path "$CHECK_PROJECT_PATH" \
+          --shared-path "$CHECK_SHARED_PATH" \
+          --exclude "${EXCLUDE[@]}" \
+          --schema "$SCHEMATRON/metadata_rules.sch" \
+          --catalog "$SCHEMATRON/catalog.xml" \
+          --saxon-classpath "$TOOLS/Saxon-HE-12.9.jar:$TOOLS/xmlresolver-5.2.2.jar:$TOOLS/xmlresolver-5.2.2-data.jar" \
+          --skeleton-dir "$TOOLS"
